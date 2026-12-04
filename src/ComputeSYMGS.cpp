@@ -996,6 +996,7 @@ __global__ void kernel_backward_sweep_0_keep(index_int_t m,
                                              const index_int_t* __restrict__ ell_col_ind,
                                              const double* __restrict__ ell_val,
                                              const index_int_t* __restrict__ diag_idx,
+                                             const double* __restrict__ inv_diag,
                                              double* __restrict__ x,
                                              double* __restrict__ kept_sum)
 {
@@ -1053,9 +1054,7 @@ __global__ void kernel_backward_sweep_0_keep(index_int_t m,
         sum = valid ? prod : sum;
     }
 
-    sum *= __drcp_rn(diag_val);
-
-    __builtin_nontemporal_store(sum, x + row);
+    __builtin_nontemporal_store(sum * __builtin_nontemporal_load(inv_diag + row), x + row);
 }
 
 // Smallest row the prolongation writes
@@ -1848,6 +1847,7 @@ static void launch_back_sweep_keep_len(int i, const SparseMatrix& A, Vector& x)
             A.ell_col_ind,                                                                      \
             A.ell_val,                                                                          \
             A.diag_idx,                                                                         \
+            A.inv_diag,                                                                         \
             x.d_values,                                                                         \
             A.lower_sum);                                                                       \
         break;
