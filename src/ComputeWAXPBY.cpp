@@ -138,7 +138,8 @@ int ComputeWAXPBY(local_int_t n,
 }
 
 // w = alpha1 * x1 + beta1 * y and y = alpha2 * x2 + beta2 * y with one read of y.
-// Both sums are formed as in kernel_waxpby. w may be x1.
+// Both sums are formed as in kernel_waxpby. w may be x1. The launch has a fixed
+// size and every thread steps through the vectors.
 template <unsigned int BLOCKSIZE>
 __launch_bounds__(BLOCKSIZE)
 __global__ void kernel_waxpby_pair(local_int_t size,
@@ -152,22 +153,21 @@ __global__ void kernel_waxpby_pair(local_int_t size,
                                    double* y)
 {
     local_int_t gid = 2 * (blockIdx.x * BLOCKSIZE + threadIdx.x);
+    local_int_t inc = 2 * gridDim.x * BLOCKSIZE;
 
-    if(gid + 1 >= size)
+    for(local_int_t idx = gid; idx + 1 < size; idx += inc)
     {
-        return;
+        double y_1 = __builtin_nontemporal_load(&reinterpret_cast<const double2*>(&y[idx])->x);
+        double y_2 = __builtin_nontemporal_load(&reinterpret_cast<const double2*>(&y[idx])->y);
+        double w_1 = fma(alpha1, __builtin_nontemporal_load(&reinterpret_cast<const double2*>(&x1[idx])->x), beta1 * y_1);
+        double w_2 = fma(alpha1, __builtin_nontemporal_load(&reinterpret_cast<const double2*>(&x1[idx])->y), beta1 * y_2);
+        double v_1 = fma(alpha2, __builtin_nontemporal_load(&reinterpret_cast<const double2*>(&x2[idx])->x), beta2 * y_1);
+        double v_2 = fma(alpha2, __builtin_nontemporal_load(&reinterpret_cast<const double2*>(&x2[idx])->y), beta2 * y_2);
+        __builtin_nontemporal_store(w_1, &reinterpret_cast<double2*>(&w[idx])->x);
+        __builtin_nontemporal_store(w_2, &reinterpret_cast<double2*>(&w[idx])->y);
+        __builtin_nontemporal_store(v_1, &reinterpret_cast<double2*>(&y[idx])->x);
+        __builtin_nontemporal_store(v_2, &reinterpret_cast<double2*>(&y[idx])->y);
     }
-
-    double y_1 = __builtin_nontemporal_load(&y[gid]);
-    double y_2 = __builtin_nontemporal_load(&y[gid+1]);
-    double w_1 = fma(alpha1, __builtin_nontemporal_load(&x1[gid]), beta1 * y_1);
-    double w_2 = fma(alpha1, __builtin_nontemporal_load(&x1[gid+1]), beta1 * y_2);
-    double v_1 = fma(alpha2, __builtin_nontemporal_load(&x2[gid]), beta2 * y_1);
-    double v_2 = fma(alpha2, __builtin_nontemporal_load(&x2[gid+1]), beta2 * y_2);
-    __builtin_nontemporal_store(w_1, &w[gid]);
-    __builtin_nontemporal_store(w_2, &w[gid+1]);
-    __builtin_nontemporal_store(v_1, &y[gid]);
-    __builtin_nontemporal_store(v_2, &y[gid+1]);
 }
 
 /*!
@@ -207,12 +207,8 @@ int ComputeFusedWAXPBYPair(local_int_t n,
     assert(y.d_values != x1.d_values && y.d_values != w.d_values);
     assert(x2.d_values != w.d_values);
 
-    constexpr int blocksize=1024;
-    // we launch half as many blocks because each block does 2 elements
-    dim3 blocks((n - 1) / (blocksize * 2) + 1);
-    dim3 threads(blocksize);
-
-    kernel_waxpby_pair<blocksize><<<blocks, threads,  0, stream_interior>>>(
+    constexpr unsigned blocksize = 1024;
+    kernel_waxpby_pair<blocksize><<<blocksize, blocksize, 0, stream_interior>>>(
                                              n,
                                              alpha1,
                                              x1.d_values,
