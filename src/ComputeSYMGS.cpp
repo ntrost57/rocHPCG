@@ -766,15 +766,6 @@ __global__ void kernel_backward_sweep_0(index_int_t m,
     __builtin_nontemporal_store(sum, x + row);
 }
 
-// sum / diag from the stored reciprocal of diag: the product and the correction
-// step a division by diag ends with
-__device__ __forceinline__ double divide_by_diag(double sum, double diag, double inv)
-{
-    double quot = sum * inv;
-
-    return fma(fma(-diag, quot, sum), inv, quot);
-}
-
 // Branch-free variant of kernel_forward_sweep_0, all rows visit their first
 // LEN entries
 template <unsigned int BLOCKSIZE, int LEN>
@@ -801,9 +792,7 @@ __global__ void kernel_forward_sweep_0_branchfree(index_int_t m,
 
     global_int_t idx = row;
 
-    double sum      = __builtin_nontemporal_load(x + row);
-    double diag_val = __builtin_nontemporal_load(ell_val + (global_int_t)diag * m + row);
-    double inv      = __builtin_nontemporal_load(inv_diag + row);
+    double sum = __builtin_nontemporal_load(x + row);
 
 #pragma unroll
     for(index_int_t p = 0; p < LEN; ++p)
@@ -820,7 +809,7 @@ __global__ void kernel_forward_sweep_0_branchfree(index_int_t m,
         idx += m;
     }
 
-    __builtin_nontemporal_store(divide_by_diag(sum, diag_val, inv), y + row);
+    __builtin_nontemporal_store(sum * __builtin_nontemporal_load(inv_diag + row), y + row);
 }
 
 // Branch-free variant of kernel_backward_sweep_0, all rows visit the LEN
@@ -849,7 +838,6 @@ __global__ void kernel_backward_sweep_0_branchfree(index_int_t m,
     global_int_t idx = (global_int_t)diag * m + row;
 
     double diag_val = __builtin_nontemporal_load(ell_val + idx);
-    double inv      = __builtin_nontemporal_load(inv_diag + row);
 
     // Scale result with diagonal entry
     double sum = x[row] * diag_val;
@@ -868,7 +856,7 @@ __global__ void kernel_backward_sweep_0_branchfree(index_int_t m,
         sum = valid ? prod : sum;
     }
 
-    __builtin_nontemporal_store(divide_by_diag(sum, diag_val, inv), x + row);
+    __builtin_nontemporal_store(sum * __builtin_nontemporal_load(inv_diag + row), x + row);
 }
 
 // Replaces each value by the largest one among the 32 consecutive threads the
