@@ -210,7 +210,7 @@ __device__ __forceinline__ void sweep_row(const index_int_t* col, const double* 
     {
         double kept = 0.0;
         int last = -1;
-#pragma unroll 4
+#pragma unroll
         for(; p < keep; ++p)
             last = accumulate<S, LDS>(col, val, p, pitch, row, offset, m, x, kept);
         const bool unchanged = last >= offset && last < first_changed;
@@ -219,7 +219,7 @@ __device__ __forceinline__ void sweep_row(const index_int_t* col, const double* 
     }
     else
         sum = x[row] * __builtin_nontemporal_load(diagonal);
-#pragma unroll 4
+#pragma unroll
     for(; p < k; ++p)
         accumulate<S, LDS>(col, val, p, pitch, row, offset, m, x, sum);
     __builtin_nontemporal_store(sum * __builtin_nontemporal_load(inv + row), x + row);
@@ -228,13 +228,14 @@ __device__ __forceinline__ void sweep_row(const index_int_t* col, const double* 
 // One workgroup per color-local tile. Both controls take exactly the same
 // per-row masking and arithmetic paths; only the source of the ELL planes
 // changes. No template cross product over lengths, kept lengths and colors.
-template <Sweep S, bool TDM>
+template <Sweep S, bool TDM, int K = -1, int KEEP = -1, bool PIPE = false>
 __global__ __launch_bounds__(tile_rows)
 void backward128(int m, int n, int offset, int k, int keep, int first_changed,
                  const signed char* __restrict__ tags, const index_int_t* __restrict__ diag_idx,
                  const index_int_t* __restrict__ col, const double* __restrict__ val,
                  const double* __restrict__ inv, double* __restrict__ sums, double* __restrict__ x)
 {
+    if constexpr(K > 0) { k = K; keep = KEEP; }
     const int gid = blockIdx.x * tile_rows;
     const int first = offset + gid, rows = min(tile_rows, n - gid), lane = threadIdx.x;
     const int tag = tags[blockIdx.x];
@@ -244,6 +245,59 @@ void backward128(int m, int n, int offset, int k, int keep, int first_changed,
         if(tag >= 0 && tag + k < width)
         {
             extern __shared__ __align__(128) double bwd_tile_lds[];
+            if constexpr(PIPE)
+            {
+                constexpr int slots = 8, panels = (K + slots - 1) / slots;
+                static_assert(K >= slots && (S != Sweep::keep || (KEEP > 0 && KEEP < K)));
+                const int row = first + lane;
+                const size_t diagonal = size_t(tag) * m + first;
+                double* sv = bwd_tile_lds;
+                auto* sc = reinterpret_cast<index_int_t*>(sv + 2 * slots * tile_rows);
+                const bool producer = __builtin_amdgcn_readfirstlane(threadIdx.x) == 0;
+                if(producer) {
+                    copy_rectangle(sv, val + diagonal + m, m, rows, slots);
+                    copy_rectangle(sc, col + diagonal + m, m, rows, slots);
+                }
+                double sum = 0, diagval = 0;
+                if(lane < rows) {
+                    if constexpr(S == Sweep::post) sum = __builtin_nontemporal_load(sums + row);
+                    else {
+                        diagval = __builtin_nontemporal_load(val + diagonal + lane);
+                        if constexpr(S == Sweep::zero) sum = x[row] * diagval;
+                    }
+                }
+#pragma unroll
+                for(int p = 0; p < panels; ++p) {
+                    __builtin_amdgcn_s_wait_tensorcnt(0);
+                    __syncthreads();
+                    if(p + 1 < panels && producer) {
+                        const int count = min(slots, K - (p + 1) * slots);
+                        const int next = ((p + 1) % 2) * slots * tile_rows;
+                        const size_t g = diagonal + size_t(1 + (p + 1) * slots) * m;
+                        copy_rectangle(sv + next, val + g, m, rows, count);
+                        copy_rectangle(sc + next, col + g, m, rows, count);
+                    }
+                    if(lane < rows) {
+                        const int base = (p % 2) * slots * tile_rows + lane;
+#pragma unroll
+                        for(int s = 0; s < slots; ++s) {
+                            if(p * slots + s < K) {
+                                const int c = accumulate<S, true>(sc + base, sv + base, s, rows,
+                                                                   row, offset, m, x, sum);
+                                if constexpr(S == Sweep::keep) {
+                                    if(p * slots + s + 1 == KEEP) {
+                                        const bool ok = c >= offset && c < first_changed;
+                                        __builtin_nontemporal_store(bits_sum(ok ? sum_bits(sum) : SYMGS_NO_KEPT_SUM), sums + row);
+                                        sum = fma(x[row], diagval, sum);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if(lane < rows) __builtin_nontemporal_store(sum * __builtin_nontemporal_load(inv + row), x + row);
+                return;
+            }
             double* sv = bwd_tile_lds;
             auto* sc = reinterpret_cast<index_int_t*>(sv + k * tile_rows);
             const size_t diagonal = size_t(tag) * m + first;
@@ -270,16 +324,24 @@ void backward128(int m, int n, int offset, int k, int keep, int first_changed,
                         keep, first_changed, val + diagonal, inv, sums, x);
 }
 
-template <Sweep S, bool TDM>
+template <Sweep S, bool TDM, int K = -1, int KEEP = -1, bool PIPE = false>
 static void dispatch(int i, const SparseMatrix& A, Vector& x, const signed char* tags)
 {
     const int k = A.upper_len[i];
     const int keep = S == Sweep::keep ? A.upper_keep[i] : 0;
-    const size_t lds = TDM ? size_t(k * tile_rows) * (sizeof(double) + sizeof(index_int_t)) : 0;
-    backward128<S, TDM><<<tile_count(A.sizes[i]), tile_rows, lds, stream_interior>>>(
+    const size_t lds = TDM ? size_t((PIPE ? 16 : k) * tile_rows) * (sizeof(double) + sizeof(index_int_t)) : 0;
+    backward128<S, TDM, K, KEEP, PIPE><<<tile_count(A.sizes[i]), tile_rows, lds, stream_interior>>>(
         A.localNumberOfRows, A.sizes[i], A.offsets[i], k, keep, A.first_changed,
         tags, A.diag_idx, A.ell_col_ind, A.ell_val, A.inv_diag, A.lower_sum, x.d_values);
     HIP_CHECK(hipGetLastError());
+}
+
+template <Sweep S, int K, int KEEP>
+static void fixed(int i, const SparseMatrix& A, Vector& x, const signed char* tags, bool tdm, bool pipe)
+{
+    if(!tdm) dispatch<S, false, K, KEEP>(i, A, x, tags);
+    else if(pipe) dispatch<S, true, K, KEEP, true>(i, A, x, tags);
+    else dispatch<S, true, K, KEEP>(i, A, x, tags);
 }
 
 template <Sweep S>
@@ -288,6 +350,26 @@ static bool launch(int i, const SparseMatrix& A, Vector& x)
     auto* plan = A.backwardTiles();
     if(!plan || plan->start[i] < 0) return false;
     const auto* tags = plan->diag + plan->start[i];
+    static const int schedule = [] {
+        const char* s = std::getenv("HPCG_BWD_SCHEDULE");
+        return s && !std::strcmp(s,"pipe") ? 2 : s && !std::strcmp(s,"fixed") ? 1 : 0;
+    }();
+    if(schedule) {
+        const int k = A.upper_len[i];
+        const int keep = S == Sweep::keep ? A.upper_keep[i] : 0;
+        // These are observed loop bounds, not assumed matrix structure.
+        // Other bounds still use the general kernel below.
+#define HPCG_BWD_FIXED(K, KEEP) \
+        if(k == K && keep == KEEP) { fixed<S, K, KEEP>(i, A, x, tags, plan->use_tdm, schedule==2); return true; }
+        if constexpr(S == Sweep::keep) {
+            HPCG_BWD_FIXED(26,18) HPCG_BWD_FIXED(24,20) HPCG_BWD_FIXED(14,12)
+            HPCG_BWD_FIXED(16,14) HPCG_BWD_FIXED(10,6) HPCG_BWD_FIXED(10,8)
+        } else {
+            HPCG_BWD_FIXED(26,0) HPCG_BWD_FIXED(24,0) HPCG_BWD_FIXED(14,0)
+            HPCG_BWD_FIXED(16,0) HPCG_BWD_FIXED(10,0)
+        }
+#undef HPCG_BWD_FIXED
+    }
     if(plan->use_tdm) dispatch<S, true>(i, A, x, tags);
     else dispatch<S, false>(i, A, x, tags);
     return true;
