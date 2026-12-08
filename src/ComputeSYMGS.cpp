@@ -1774,9 +1774,13 @@ int ComputeSYMGS(const SparseMatrix& A, const Vector& r, Vector& x, bool kept_su
     return 0;
 }
 
+#include "ForwardTdmExperiment.hpp"
+
 // Launches the branch-free forward sweep of color i, if there is one
 static bool launch_fwd_sweep_branchfree(int i, const SparseMatrix& A, const Vector& r, Vector& x)
 {
+    if(A.lower_len[i] >= 16 && hpcg_fwd_tdm::try_launch(i, A, r, x)) return true;
+
     dim3 blocks((A.sizes[i] - 1) / 1024 + 1);
     dim3 threads(1024);
 
