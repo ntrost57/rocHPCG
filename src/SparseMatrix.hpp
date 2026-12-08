@@ -72,6 +72,13 @@ typedef std::map< global_int_t, index_int_t > GlobalToLocalMap;
 using GlobalToLocalMap = std::unordered_map< global_int_t, index_int_t >;
 #endif
 
+// Optional experiment metadata; no tags or color table are allocated by default.
+struct BackwardTilePlan {
+  signed char* diag;       // device: common diagonal slot, -1 for a mixed tile
+  bool use_tdm;
+  std::vector<int> start;  // host: first tag per color, -1 to use the stock launcher
+};
+
 struct SparseMatrix_STRUCT {
   char  * title; //!< name of the sparse matrix
   Geometry * geom; //!< geometry associated with this matrix
@@ -98,7 +105,8 @@ struct SparseMatrix_STRUCT {
    */
   mutable struct SparseMatrix_STRUCT * Ac; // Coarse grid matrix
   mutable MGData * mgData; // Pointer to the coarse level data for this fine matrix
-  void * optimizationData;  // pointer that can be used to store implementation-specific data
+  void * optimizationData;  // rocHPCG's optional matrix-owned backward tile plan
+  BackwardTilePlan* backwardTiles() const { return static_cast<BackwardTilePlan*>(optimizationData); }
 
 #ifndef HPCG_NO_MPI
   index_int_t numberOfExternalValues; //!< number of entries that are external to this process
@@ -235,6 +243,7 @@ inline void InitializeSparseMatrix(SparseMatrix & A, Geometry * geom) {
   A.lower_sum = NULL;
   A.upper_keep = NULL;
   A.first_changed = 0;
+  A.optimizationData = NULL;
 
   return;
 }
@@ -351,6 +360,11 @@ inline void DeleteMatrix(SparseMatrix & A) {
   delete[] A.lower_len;
   delete[] A.upper_len;
   delete[] A.upper_keep;
+  if(auto* plan = A.backwardTiles()) {
+    HIP_CHECK(deviceFree(plan->diag));
+    delete plan;
+    A.optimizationData = NULL;
+  }
 
   return;
 }

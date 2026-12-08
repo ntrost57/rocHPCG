@@ -1456,7 +1456,9 @@ static bool keeps_upper_sum(int i, const SparseMatrix& A)
     return A.upper_keep != NULL && A.upper_keep[i] > 0;
 }
 
-void ExtractKeptSweepLengths(SparseMatrix& A)
+#include "BackwardTdmExperiment.hpp"
+
+static void extract_kept_lengths(SparseMatrix& A)
 {
     // The sums are kept in A.lower_sum, by the branch-free sweeps
     if(!BranchFreeRows() || A.mgData == NULL || A.lower_sum == NULL || A.ell_width != 27)
@@ -1568,6 +1570,12 @@ void ExtractKeptSweepLengths(SparseMatrix& A)
     }
 }
 
+void ExtractKeptSweepLengths(SparseMatrix& A)
+{
+    extract_kept_lengths(A);
+    bwd_experiment::setup(A);
+}
+
 // Sweeps the rows of color i with halo columns
 static void launch_symgs_halo_rows_branchfree(int i, const SparseMatrix& A, const Vector& r, Vector& x)
 {
@@ -1672,6 +1680,12 @@ static void launch_symgs_forward_sweep_keep(int i, const SparseMatrix& A, const 
 // Launches the backward sweep of color i that continues from A.lower_sum
 static void launch_symgs_backward_sweep_branchfree(int i, const SparseMatrix& A, const Vector& r, Vector& x)
 {
+    if(bwd_experiment::launch<bwd_experiment::Sweep::post>(i, A, x))
+    {
+        launch_symgs_halo_rows_branchfree(i, A, r, x);
+        return;
+    }
+
     dim3 blocks((A.sizes[i] - 1) / 1024 + 1);
     dim3 threads(1024);
 
@@ -1809,6 +1823,8 @@ static bool launch_fwd_sweep_branchfree(int i, const SparseMatrix& A, const Vect
 // Launches the branch-free backward sweep of color i, if there is one
 static bool launch_back_sweep_branchfree(int i, const SparseMatrix& A, Vector& x)
 {
+    if(bwd_experiment::launch<bwd_experiment::Sweep::zero>(i, A, x)) return true;
+
     dim3 blocks((A.sizes[i] - 1) / 1024 + 1);
     dim3 threads(1024);
 
@@ -1863,6 +1879,8 @@ static void launch_back_sweep_keep_len(int i, const SparseMatrix& A, Vector& x)
 // Launches the backward sweep of color i that keeps sums in A.lower_sum
 static void launch_back_sweep_keep(int i, const SparseMatrix& A, Vector& x)
 {
+    if(bwd_experiment::launch<bwd_experiment::Sweep::keep>(i, A, x)) return;
+
     switch(A.upper_len[i] - A.upper_keep[i])
     {
 #define SYMGS_SWEEP_CASE(CHG)                      \
